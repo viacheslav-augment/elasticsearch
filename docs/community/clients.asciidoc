@@ -67,18 +67,166 @@ See the http://www.elasticsearch.org/guide/en/elasticsearch/client/python-api/cu
 
 
 [[community-javascript]]
-=== Javascript
+=== JavaScript
+
+The official https://github.com/elasticsearch/elasticsearch-js[Elasticsearch.js]
+client provides access to the complete Elasticsearch REST API from Node.js and
+modern browsers. It supports callbacks and promises, load balances requests
+across configured nodes, and can discover cluster nodes automatically.
+
+[float]
+==== Installation
+
+For Node.js, install the client in your application with npm:
+
+[source,shell]
+--------------------------------------------------
+npm install elasticsearch
+--------------------------------------------------
+
+Then load the module with `require`:
+
+[source,js]
+--------------------------------------------------
+var elasticsearch = require('elasticsearch');
+--------------------------------------------------
+
+For browser applications, download and extract an official browser archive
+from the https://github.com/elasticsearch/elasticsearch-js[Elasticsearch.js
+project]. Choose the file for your application:
+
+* `elasticsearch.js` for standalone JavaScript applications
+* `elasticsearch.jquery.js` for applications that already use jQuery
+* `elasticsearch.angular.js` for AngularJS applications
+
+Includ the selected script after its framework dependency, if any. Browser
+clients make requests directly to Elasticsearch, so deploy the script on the
+same origin as Elasticsearch or configure the server to accept requests from
+the application's origin. Do not put privileged credentials in browser code;
+use a server-side proxy when the cluster should not be exposed directly to
+users.
+
+[float]
+==== Creating a client
+
+In Node.js, create a client with the default `localhost:9200` connection:
+
+[source,js]
+--------------------------------------------------
+var elasticsearch = require('elasticsearch');
+var client = new elasticsearch.Client();
+--------------------------------------------------
+
+Pass `host` for a single node, or `hosts` to load balance requests across
+multiple nodes. The following client also discovers the rest of the cluster at
+startup and refreshes its node list every five minutes:
+
+[source,js]
+--------------------------------------------------
+var client = new elasticsearch.Client({
+  hosts: ['es1.example.com:9200', 'es2.example.com:9200'],
+  sniffOnStart: true,
+  sniffInterval: 300000
+});
+--------------------------------------------------
+
+The standalone browser build adds `elasticsearch` to `window`:
+
+[source,html]
+--------------------------------------------------
+<script src="elasticsearch.js"></script>
+<script>
+  var client = new elasticsearch.Client({ host: 'localhost:9200' });
+</script>
+---------------------------------------------------
+
+The jQuery build exposes the client as `jQuery.es.Client`:
+
+[source,js]
+--------------------------------------------------
+var client = new jQuery.es.Client({ host: 'localhost:9200' });
+--------------------------------------------------
+
+The AngularJS build registers an `elasticsearch` module and provides an
+`esFactory` service:
+
+[source,js]
+--------------------------------------------------
+var app = angular.module('app', ['elasticsearch']);
+app.service('es', function (esFactory) {
+  return esFactory({ host: 'localhost:9200' });
+});
+--------------------------------------------------
+
+[float]
+==== Calling APIs
+
+Client methods correspond to Elasticsearch REST APIs. Parameters are supplied
+as an object; every method accepts a Node-style callback and also returns a
+promise when the callback is omitted.
+
+Check cluster health with a callback:
+
+[source,js]
+--------------------------------------------------
+client.cluster.health(function (error, response) {
+  if (error) {
+    console.error(error.message);
+    return;
+  }
+  console.log(response);
+});
+--------------------------------------------------
+
+Index a document:
+
+[source,js]
+--------------------------------------------------
+client.index({
+  index: 'blog',
+  type: 'post',
+  id: '1',
+  body: {
+    title: 'JavaScript Everywhere!',
+    published: '2013-12-17'
+  }
+}, function (error, response) {
+  if (error) console.error(error.message);
+});
+--------------------------------------------------
+
+Search with a promise:
+
+[source,js]
+--------------------------------------------------
+client.search({
+  index: 'blog',
+  type: 'post',
+  body: {
+    query: { match: { title: 'javascript' } }
+  }
+}).then(function (response) {
+  console.log(response.hits.hits);
+}, function (error) {
+  console.error(error.message);
+});
+--------------------------------------------------
+
+See the http://www.elasticsearch.org/guide/en/elasticsearch/client/javascript-api/current/index.html[Elasticsearch.js documentation]
+for all configuration options and API methods.
+
+Other JavaScript libraries include:
 
 * https://github.com/fullscale/elastic.js[Elastic.js]:
-  A JavaScript implementation of the ElasticSearch Query DSL and Core API.
+  A JavaScript implementation of the Elasticsearch Query DSL and Core API.
 
 * https://github.com/phillro/node-elasticsearch-client[node-elasticsearch-client]:
-  A NodeJS client for elastic search.
+  A Node.js client for Elasticsearch.
 
 * https://github.com/ramv/node-elastical[node-elastical]:
-  Node.js client for the ElasticSearch REST API
+  A Node.js client for the Elasticsearch REST API.
 
-* https://github.com/printercu/elastics[elastics]: Simple tiny client that just works
+* https://github.com/printercu/elastics[elastics]: A small JavaScript client.
 
 
 [[community-dotnet]]
