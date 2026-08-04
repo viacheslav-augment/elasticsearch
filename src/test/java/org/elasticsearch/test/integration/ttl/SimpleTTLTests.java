@@ -115,6 +115,19 @@ public class SimpleTTLTests extends AbstractNodesTests {
         assertThat(ttl0, greaterThan(0L));
         assertThat(ttl0, lessThan(providedTTLValue - (now1 - now)));
 
+        // verify the ttl is present and still decreasing when getting the doc that was indexed with routing
+        now1 = System.currentTimeMillis();
+        getResponse = client.prepareGet("test", "type1", "with_routing").setRouting("routing").setFields("_ttl").setRealtime(true).execute().actionGet();
+        ttl0 = ((Number) getResponse.field("_ttl").value()).longValue();
+        assertThat(ttl0, greaterThan(0L));
+        assertThat(ttl0, lessThan(providedTTLValue - (now1 - now)));
+        // same routed doc, non realtime (stored) get
+        now1 = System.currentTimeMillis();
+        getResponse = client.prepareGet("test", "type1", "with_routing").setRouting("routing").setFields("_ttl").setRealtime(false).execute().actionGet();
+        ttl0 = ((Number) getResponse.field("_ttl").value()).longValue();
+        assertThat(ttl0, greaterThan(0L));
+        assertThat(ttl0, lessThan(providedTTLValue - (now1 - now)));
+
         // no TTL provided so no TTL fetched
         getResponse = client.prepareGet("test", "type1", "no_ttl").setFields("_ttl").setRealtime(true).execute().actionGet();
         assertThat(getResponse.field("_ttl"), nullValue());
