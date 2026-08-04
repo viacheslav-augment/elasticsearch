@@ -67,6 +67,24 @@ public class TTLMappingTests {
     }
 
     @Test
+    public void testDefaultTTLSetInSourceToParse() throws Exception {
+        String mapping = XContentFactory.jsonBuilder().startObject().startObject("type")
+                .startObject("_ttl").field("enabled", "yes").field("default", "1d").endObject()
+                .endObject().endObject().string();
+        DocumentMapper docMapper = MapperTests.newParser().parse(mapping);
+        byte[] source = XContentFactory.jsonBuilder()
+                .startObject()
+                .field("field", "value")
+                .endObject()
+                .copiedBytes();
+        SourceToParse sourceToParse = SourceToParse.source(source).type("type").id("1");
+        ParsedDocument doc = docMapper.parse(sourceToParse);
+
+        assertThat(doc.rootDoc().getFieldable("_ttl"), notNullValue());
+        assertThat(sourceToParse.ttl(), equalTo(docMapper.TTLFieldMapper().defaultTTL()));
+    }
+
+    @Test
     public void testDefaultValues() throws Exception {
         String mapping = XContentFactory.jsonBuilder().startObject().startObject("type").endObject().string();
         DocumentMapper docMapper = MapperTests.newParser().parse(mapping);
