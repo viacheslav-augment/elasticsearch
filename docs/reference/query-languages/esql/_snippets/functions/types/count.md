@@ -4,11 +4,13 @@
 
 | field | result |
 | --- | --- |
+| aggregate_metric_double | long |
 | boolean | long |
 | cartesian_point | long |
 | cartesian_shape | long |
 | date | long |
 | date_nanos | long |
+| dense_vector | long |
 | double | long |
 | geo_point | long |
 | geo_shape | long |

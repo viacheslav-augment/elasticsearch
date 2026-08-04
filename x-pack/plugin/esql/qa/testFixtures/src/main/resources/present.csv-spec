@@ -110,3 +110,78 @@ FROM employees
 p_true:boolean    | p_false:boolean
 true              | false
 ;
+
+PRESENT with per-agg filter with toInteger
+required_capability: fn_present
+
+FROM employees
+| STATS p_true = TO_INTEGER(PRESENT(salary)) WHERE gender == "M",
+        p_false = TO_INTEGER(PRESENT(salary)) WHERE gender == "X"
+;
+
+p_true:integer    | p_false:integer
+1                 | 0
+;
+
+TO_INTEGER(PRESENT) with filter returns 1
+required_capability: fn_present
+
+FROM employees
+| WHERE emp_no IN (10019, 10020)
+| STATS is_present = TO_INTEGER(PRESENT(languages))
+;
+
+is_present:integer
+1
+;
+
+TO_INTEGER(PRESENT) with filter returns 0
+required_capability: fn_present
+
+// tag::present-as-integer[]
+FROM employees
+| WHERE emp_no == 10020
+| STATS is_present = TO_INTEGER(PRESENT(languages))
+// end::present-as-integer[]
+;
+
+// tag::present-as-integer-result[]
+is_present:integer
+0
+// end::present-as-integer-result[]
+;
+
+fixPresentOnStatsWithFalseFilter
+required_capability: fix_present_and_absent_on_stats_with_false_filter
+
+ROW a = 3
+| STATS x = PRESENT(a) WHERE FALSE
+| KEEP x
+;
+
+x:boolean
+false
+;
+
+fixPresentOnLiteralNull
+required_capability: fix_agg_on_null_by_replacing_with_eval
+
+ROW x = null
+| STATS PRESENT(x)
+;
+
+PRESENT(x):boolean
+false
+;
+
+fixPresentOnChildLiteralNull
+required_capability: fix_agg_on_null_by_replacing_with_eval
+
+ROW x = 0
+| STATS PRESENT(null)
+;
+
+PRESENT(null):boolean
+false
+;
+

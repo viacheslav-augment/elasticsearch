@@ -87,6 +87,7 @@ import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
@@ -1393,7 +1394,7 @@ public class DataStreamIT extends ESIntegTestCase {
     public void testGetDataStream() throws Exception {
         Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, maximumNumberOfReplicas() + 2).build();
         DataStreamLifecycle.Template lifecycle = DataStreamLifecycle.dataLifecycleBuilder()
-            .dataRetention(randomPositiveTimeValue())
+            .dataRetention(randomTimeValueGreaterThan(TimeValue.timeValueSeconds(10)))
             .buildTemplate();
         putComposableIndexTemplate("template_for_foo", null, List.of("metrics-foo*"), settings, null, null, lifecycle, false);
         int numDocsFoo = randomIntBetween(2, 16);
@@ -1856,7 +1857,7 @@ public class DataStreamIT extends ESIntegTestCase {
             var e = expectThrows(InvalidAliasNameException.class, indicesAdmin().aliases(aliasesAddRequest));
             assertThat(
                 e.getMessage(),
-                equalTo("Invalid alias name [logs]: an index or data stream exists with the same name as the alias")
+                equalTo("Invalid alias name [logs]: an index, data stream, or ESQL view exists with the same name as the alias")
             );
         }
         {
@@ -1878,7 +1879,7 @@ public class DataStreamIT extends ESIntegTestCase {
             );
             assertThat(
                 e.getCause().getMessage(),
-                equalTo("Invalid alias name [logs]: an index or data stream exists with the same name as the alias")
+                equalTo("Invalid alias name [logs]: an index, data stream, or ESQL view exists with the same name as the alias")
             );
         }
     }

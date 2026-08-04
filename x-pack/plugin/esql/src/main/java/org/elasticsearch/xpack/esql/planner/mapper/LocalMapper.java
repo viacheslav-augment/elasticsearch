@@ -41,6 +41,10 @@ import java.util.List;
  */
 public class LocalMapper {
 
+    public static LocalMapper INSTANCE = new LocalMapper();
+
+    private LocalMapper() {}
+
     public PhysicalPlan map(LogicalPlan p) {
 
         if (p instanceof LeafPlan leaf) {
@@ -108,7 +112,6 @@ public class LocalMapper {
                         join.source(),
                         left,
                         localData,
-                        config.matchFields(),
                         config.leftFields(),
                         config.rightFields(),
                         join.rightOutputFields()
@@ -140,9 +143,11 @@ public class LocalMapper {
                 fragmentExec,
                 config.leftFields(),
                 config.rightFields(),
-                join.rightOutputFields()
+                join.rightOutputFields(),
+                config.joinOnConditions()
             );
         }
         return MapperUtils.unsupported(binary);
     }
+
 }

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.inference.services.elastic.densetextembeddings;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.TransportVersions;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -43,6 +42,14 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
         ElasticInferenceServiceRateLimitServiceSettings {
 
     public static final String NAME = "elastic_inference_service_dense_embeddings_service_settings";
+    public static final DenseVectorFieldMapper.ElementType SUPPORTED_ELEMENT_TYPE = DenseVectorFieldMapper.ElementType.FLOAT;
+
+    private static final TransportVersion ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED = TransportVersion.fromName(
+        "ml_inference_elastic_dense_text_embeddings_added"
+    );
+    private static final TransportVersion INFERENCE_API_DISABLE_EIS_RATE_LIMITING = TransportVersion.fromName(
+        "inference_api_disable_eis_rate_limiting"
+    );
 
     private final String modelId;
     private final SimilarityMeasure similarity;
@@ -97,7 +104,7 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
         this.maxInputTokens = in.readOptionalVInt();
         this.rateLimitSettings = RateLimitSettings.DISABLED_INSTANCE;
 
-        if (in.getTransportVersion().before(TransportVersions.INFERENCE_API_DISABLE_EIS_RATE_LIMITING)) {
+        if (in.getTransportVersion().supports(INFERENCE_API_DISABLE_EIS_RATE_LIMITING) == false) {
             new RateLimitSettings(in);
         }
     }
@@ -128,7 +135,7 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
 
     @Override
     public DenseVectorFieldMapper.ElementType elementType() {
-        return DenseVectorFieldMapper.ElementType.FLOAT;
+        return SUPPORTED_ELEMENT_TYPE;
     }
 
     public RateLimitSettings getRateLimitSettings() {
@@ -143,14 +150,6 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
     @Override
     public XContentBuilder toXContentFragmentOfExposedFields(XContentBuilder builder, Params params) throws IOException {
         builder.field(MODEL_ID, modelId);
-        rateLimitSettings.toXContent(builder, params);
-
-        return builder;
-    }
-
-    @Override
-    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-        builder.startObject();
 
         if (similarity != null) {
             builder.field(SIMILARITY, similarity);
@@ -164,6 +163,15 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
             builder.field(MAX_INPUT_TOKENS, maxInputTokens);
         }
 
+        rateLimitSettings.toXContent(builder, params);
+
+        return builder;
+    }
+
+    @Override
+    public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        builder.startObject();
+
         toXContentFragmentOfExposedFields(builder, params);
 
         builder.endObject();
@@ -173,13 +181,12 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
     @Override
     public TransportVersion getMinimalSupportedVersion() {
         assert false : "should never be called when supportsVersion is used";
-        return TransportVersions.ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED;
+        return ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED;
     }
 
     @Override
     public boolean supportsVersion(TransportVersion version) {
-        return version.onOrAfter(TransportVersions.ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED)
-            || version.isPatchFrom(TransportVersions.ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED_8_19);
+        return version.supports(ML_INFERENCE_ELASTIC_DENSE_TEXT_EMBEDDINGS_ADDED);
     }
 
     @Override
@@ -188,7 +195,7 @@ public class ElasticInferenceServiceDenseTextEmbeddingsServiceSettings extends F
         out.writeOptionalEnum(SimilarityMeasure.translateSimilarity(similarity, out.getTransportVersion()));
         out.writeOptionalVInt(dimensions);
         out.writeOptionalVInt(maxInputTokens);
-        if (out.getTransportVersion().before(TransportVersions.INFERENCE_API_DISABLE_EIS_RATE_LIMITING)) {
+        if (out.getTransportVersion().supports(INFERENCE_API_DISABLE_EIS_RATE_LIMITING) == false) {
             rateLimitSettings.writeTo(out);
         }
     }

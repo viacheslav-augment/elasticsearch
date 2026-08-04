@@ -14,17 +14,20 @@ import io.opentelemetry.proto.resource.v1.Resource;
 
 import com.google.protobuf.ByteString;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.cluster.routing.TsidBuilder;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.DataPoint;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.DataPointGroupingContext;
+import org.elasticsearch.xpack.oteldata.otlp.datapoint.ExponentialHistogramConverter;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.TargetIndex;
 import org.elasticsearch.xpack.oteldata.otlp.proto.BufferedByteStringAccessor;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -35,14 +38,20 @@ public class MetricDocumentBuilder {
 
     private final BufferedByteStringAccessor byteStringAccessor;
     private final BufferedMurmur3Hasher hasher = new BufferedMurmur3Hasher(0);
+    private final MappingHints defaultMappingHints;
+    private final ExponentialHistogramConverter.BucketBuffer scratch = new ExponentialHistogramConverter.BucketBuffer();
 
-    public MetricDocumentBuilder(BufferedByteStringAccessor byteStringAccessor) {
+    public MetricDocumentBuilder(BufferedByteStringAccessor byteStringAccessor, MappingHints defaultMappingHints) {
         this.byteStringAccessor = byteStringAccessor;
+        this.defaultMappingHints = defaultMappingHints;
     }
 
-    public HashMap<String, String> buildMetricDocument(XContentBuilder builder, DataPointGroupingContext.DataPointGroup dataPointGroup)
-        throws IOException {
-        HashMap<String, String> dynamicTemplates = new HashMap<>();
+    public BytesRef buildMetricDocument(
+        XContentBuilder builder,
+        DataPointGroupingContext.DataPointGroup dataPointGroup,
+        Map<String, String> dynamicTemplates,
+        Map<String, Map<String, String>> dynamicTemplateParams
+    ) throws IOException {
         List<DataPoint> dataPoints = dataPointGroup.dataPoints();
         builder.startObject();
         builder.field("@timestamp", TimeUnit.NANOSECONDS.toMillis(dataPointGroup.getTimestampUnixNano()));
@@ -53,18 +62,24 @@ public class MetricDocumentBuilder {
         buildDataStream(builder, dataPointGroup.targetIndex());
         buildScope(builder, dataPointGroup.scopeSchemaUrl(), dataPointGroup.scope());
         buildDataPointAttributes(builder, dataPointGroup.dataPointAttributes(), dataPointGroup.unit());
-        builder.field("_metric_names_hash", dataPointGroup.getMetricNamesHash(hasher));
+        String metricNamesHash = dataPointGroup.getMetricNamesHash(hasher);
+        builder.field("_metric_names_hash", metricNamesHash);
 
         long docCount = 0;
         builder.startObject("metrics");
         for (int i = 0, dataPointsSize = dataPoints.size(); i < dataPointsSize; i++) {
             DataPoint dataPoint = dataPoints.get(i);
             builder.field(dataPoint.getMetricName());
-            MappingHints mappingHints = MappingHints.fromAttributes(dataPoint.getAttributes());
-            dataPoint.buildMetricValue(mappingHints, builder);
+            MappingHints mappingHints = defaultMappingHints.withConfigFromAttributes(dataPoint.getAttributes());
+            dataPoint.buildMetricValue(mappingHints, builder, scratch);
             String dynamicTemplate = dataPoint.getDynamicTemplate(mappingHints);
             if (dynamicTemplate != null) {
-                dynamicTemplates.put("metrics." + dataPoint.getMetricName(), dynamicTemplate);
+                String metricFieldPath = "metrics." + dataPoint.getMetricName();
+                dynamicTemplates.put(metricFieldPath, dynamicTemplate);
+                if (dataPointGroup.unit() != null && dataPointGroup.unit().isEmpty() == false) {
+                    // Store the unit of the metric in the dynamic template parameters
+                    dynamicTemplateParams.put(metricFieldPath, Map.of("unit", dataPointGroup.unit()));
+                }
             }
             if (mappingHints.docCount()) {
                 docCount = dataPoint.getDocCount();
@@ -75,7 +90,9 @@ public class MetricDocumentBuilder {
             builder.field("_doc_count", docCount);
         }
         builder.endObject();
-        return dynamicTemplates;
+        TsidBuilder tsidBuilder = dataPointGroup.tsidBuilder();
+        tsidBuilder.addStringDimension("_metric_names_hash", metricNamesHash);
+        return tsidBuilder.buildTsid();
     }
 
     private void buildResource(Resource resource, ByteString schemaUrl, XContentBuilder builder) throws IOException {

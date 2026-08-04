@@ -3,5 +3,5 @@
 **Parameters**
 
 `string`
-:   URL to encode.
+:   The URL to encode.
 

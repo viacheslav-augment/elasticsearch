@@ -65,7 +65,7 @@ public abstract class FallbackSyntheticSourceBlockLoader implements BlockLoader 
 
     @Override
     public StoredFieldsSpec rowStrideStoredFieldSpec() {
-        return new StoredFieldsSpec(false, false, Set.of(), new IgnoredFieldsSpec(Set.of(fieldName), ignoredSourceFormat));
+        return StoredFieldsSpec.withSourcePaths(ignoredSourceFormat, Set.of(fieldName));
     }
 
     @Override
@@ -76,6 +76,11 @@ public abstract class FallbackSyntheticSourceBlockLoader implements BlockLoader 
     @Override
     public SortedSetDocValues ordinals(LeafReaderContext context) throws IOException {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public String toString() {
+        return "FallbackToSource[" + reader + "]";
     }
 
     public static Set<String> splitIntoFieldPaths(String fieldName) {
@@ -261,6 +266,11 @@ public abstract class FallbackSyntheticSourceBlockLoader implements BlockLoader 
         @Override
         public boolean canReuse(int startingDocID) {
             return true;
+        }
+
+        @Override
+        public String toString() {
+            return "FallbackToSource[" + reader + "]";
         }
     }
 

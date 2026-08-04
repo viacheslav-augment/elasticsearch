@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -56,8 +57,8 @@ import static org.hamcrest.Matchers.not;
 @SuppressWarnings("unchecked")
 @ESIntegTestCase.ClusterScope(maxNumDataNodes = 1)
 public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
-    private static final Long NUM_DOCS = 500L;
-    private static final Long TIME_RANGE_SECONDS = 900L;
+    private static final Long NUM_DOCS = 2000L;
+    private static final Long TIME_RANGE_SECONDS = 3600L;
     private static final String DATASTREAM_NAME = "tsit_ds";
     private static final Integer SECONDS_IN_WINDOW = 60;
     private static final List<Tuple<String, Integer>> WINDOW_OPTIONS = List.of(
@@ -70,6 +71,25 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
         Tuple.tuple("10 minutes", 600),
         Tuple.tuple("30 minutes", 1800),
         Tuple.tuple("1 hour", 3600)
+    );
+    private static final List<Tuple<String, DeltaAgg>> DELTA_AGG_OPTIONS = List.of(
+        Tuple.tuple("rate", DeltaAgg.RATE),
+        Tuple.tuple("irate", DeltaAgg.IRATE),
+        Tuple.tuple("increase", DeltaAgg.INCREASE),
+        Tuple.tuple("idelta", DeltaAgg.IDELTA),
+        Tuple.tuple("delta", DeltaAgg.DELTA)
+    );
+    private static final Map<DeltaAgg, String> DELTA_AGG_METRIC_MAP = Map.of(
+        DeltaAgg.RATE,
+        "counterl_hdd.bytes.read",
+        DeltaAgg.IRATE,
+        "counterl_hdd.bytes.read",
+        DeltaAgg.IDELTA,
+        "gaugel_hdd.bytes.used",
+        DeltaAgg.INCREASE,
+        "counterl_hdd.bytes.read",
+        DeltaAgg.DELTA,
+        "gaugel_hdd.bytes.used"
     );
 
     private List<XContentBuilder> documents;
@@ -211,6 +231,27 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
         return rowKey;
     }
 
+    private static String getTimeseriesId(List<String> rowKey) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < rowKey.size() - 1; i++) {  // Skip the timestamp.
+            sb.append(rowKey.get(i));
+        }
+        return sb.toString();
+    }
+
+    static Integer getTimestampIndex(String esqlQuery) {
+        // first we get the stats command after the pipe
+        var statsIndex = esqlQuery.indexOf("| STATS");
+        var nextPipe = esqlQuery.indexOf("|", statsIndex + 1);
+
+        var statsCommand = esqlQuery.substring(statsIndex, nextPipe);
+        // then we count the number of commas before "BY "
+        var byTbucketIndex = statsCommand.indexOf("BY ");
+        var statsPart = statsCommand.substring(0, byTbucketIndex);
+        // the number of columns is the number of commas + 1
+        return (int) statsPart.chars().filter(ch -> ch == ',').count() + 1;
+    }
+
     @Override
     public EsqlQueryResponse run(EsqlQueryRequest request) {
         assumeTrue("time series available in snapshot builds only", Build.current().isSnapshot());
@@ -243,23 +284,89 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    enum DeltaAgg {
+        RATE,
+        IRATE,
+        IDELTA,
+        INCREASE,
+        DELTA
+    }
+
     // A record that holds min, max, avg, count and sum of rates calculated from a timeseries.
     record RateStats(Long count, RateRange max, RateRange avg, RateRange min, RateRange sum) {}
 
-    static RateStats calculateRateAggregation(
-        Collection<List<Tuple<String, Tuple<Instant, Double>>>> allTimeseries,
-        Integer secondsInWindow
+    static RateStats calculateDeltaAggregation(
+        List<Collection<List<Tuple<String, Tuple<Instant, Double>>>>> allTimeseries,
+        int offset,
+        Integer secondsInWindow,
+        DeltaAgg deltaAgg
     ) {
-        List<RateRange> allRates = allTimeseries.stream().map(timeseries -> {
-            if (timeseries.size() < 2) {
-                return null;
+        List<RateRange> allRates = allTimeseries.get(offset).stream().map(timeseries -> {
+            timeseries = new ArrayList<>(timeseries); // Copy time series to add adjacent tuples without affecting results.
+            timeseries.sort(Comparator.comparing(t -> t.v2().v1())); // Sort the timeseries by timestamp
+
+            boolean addedLowerBoundary = false;
+            boolean addedUpperBoundary = false;
+            if (deltaAgg.equals(DeltaAgg.RATE) || deltaAgg.equals(DeltaAgg.INCREASE)) {
+                if (offset > 0) {
+                    var previousWindow = allTimeseries.get(offset - 1);
+                    if (previousWindow.isEmpty() == false) {
+                        addedLowerBoundary = addBoundaryTuple(timeseries, previousWindow, secondsInWindow, true);
+                    }
+                }
+                if (offset < allTimeseries.size() - 1) {
+                    var nextWindow = allTimeseries.get(offset + 1);
+                    if (nextWindow.isEmpty() == false) {
+                        addedUpperBoundary = addBoundaryTuple(timeseries, nextWindow, secondsInWindow, false);
+                    }
+                }
             }
-            // Sort the timeseries by timestamp
-            timeseries.sort((t1, t2) -> t1.v2().v1().compareTo(t2.v2().v1()));
+            if (timeseries.size() < 2) {
+                if ((deltaAgg.equals(DeltaAgg.RATE) || deltaAgg.equals(DeltaAgg.INCREASE))
+                    && timeseries.size() == 1
+                    && timeseries.getFirst().v2().v1().toEpochMilli() % (secondsInWindow * 1000L) == 0
+                    && offset > 0) {
+                    // Value at lower boundary is present, check if there's one in the previous window to use.
+                    addLastTupleFromLowerWindow(timeseries, allTimeseries.get(offset - 1), secondsInWindow);
+                }
+                if (timeseries.size() < 2) {
+                    return null;
+                }
+            }
             var firstTs = timeseries.getFirst().v2().v1();
             var lastTs = timeseries.getLast().v2().v1();
+            var tsDurationSeconds = (lastTs.toEpochMilli() - firstTs.toEpochMilli()) / 1000.0;
+            if (deltaAgg.equals(DeltaAgg.IRATE)) {
+                var lastVal = timeseries.getLast().v2().v2();
+                var secondLastVal = timeseries.get(timeseries.size() - 2).v2().v2();
+                var irate = (lastVal >= secondLastVal ? lastVal - secondLastVal : lastVal) / (lastTs.toEpochMilli() - timeseries.get(
+                    timeseries.size() - 2
+                ).v2().v1().toEpochMilli()) * 1000;
+                return new RateRange(irate * 0.999, irate * 1.001); // Add 0.1% tolerance
+            } else if (deltaAgg.equals(DeltaAgg.DELTA)) {
+                var firstVal = timeseries.getFirst().v2().v2();
+                var lastVal = timeseries.getLast().v2().v2();
+                var delta = lastVal - firstVal;
+                // We must extrapolate the delta to the window size
+                var windowSizeFactor = secondsInWindow / tsDurationSeconds;
+                if (delta < 0) {
+                    return new RateRange(delta * windowSizeFactor * 1.001, delta * 0.999); // Add 0.1% tolerance
+                } else {
+                    return new RateRange(delta * 0.999, delta * windowSizeFactor * 1.001); // Add 0.1% tolerance
+                }
+            } else if (deltaAgg.equals(DeltaAgg.IDELTA)) {
+                var lastVal = timeseries.getLast().v2().v2();
+                var secondLastVal = timeseries.get(timeseries.size() - 2).v2().v2();
+                var idelta = lastVal - secondLastVal;
+                if (idelta < 0) {
+                    return new RateRange(idelta * 1.001, idelta * 0.999); // Add 0.1% tolerance
+                } else {
+                    return new RateRange(idelta * 0.999, idelta * 1.001); // Add 0.1% tolerance
+                }
+            }
+            assert deltaAgg == DeltaAgg.RATE || deltaAgg == DeltaAgg.INCREASE;
             Double lastValue = null;
-            Double counterGrowth = 0.0;
+            double counterGrowth = 0.0;
             for (Tuple<String, Tuple<Instant, Double>> point : timeseries) {
                 var currentValue = point.v2().v2();
                 if (currentValue == null) {
@@ -277,10 +384,25 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                 }
                 lastValue = currentValue; // Update last value for next iteration
             }
-            return new RateRange(
-                counterGrowth / secondsInWindow * 0.99, // Add 1% tolerance to the lower bound
-                1000.0 * counterGrowth / (lastTs.toEpochMilli() - firstTs.toEpochMilli()) * 1.01 // Add 1% tolerance to the upper bound
-            );
+
+            // Account for extrapolation in case there are no adjacent buckets.
+            if (timeseries.size() > 2) {
+                if (addedLowerBoundary && addedUpperBoundary == false) {
+                    firstTs = timeseries.get(1).v2().v1();
+                } else if (addedLowerBoundary == false && addedUpperBoundary) {
+                    lastTs = timeseries.get(timeseries.size() - 2).v2().v1();
+                }
+                tsDurationSeconds = (lastTs.toEpochMilli() - firstTs.toEpochMilli()) / 1000.0;
+            }
+
+            if (deltaAgg.equals(DeltaAgg.INCREASE)) {
+                // TODO: get tighter bounds by applying interpolation instead of median between adjacent buckets
+                return new RateRange(counterGrowth * 0.9, counterGrowth * secondsInWindow / tsDurationSeconds * 1.1);
+            } else {
+                double lowBound = counterGrowth / secondsInWindow * 0.9;
+                double highBound = counterGrowth / tsDurationSeconds * 1.1;
+                return new RateRange(lowBound, highBound);
+            }
         }).filter(Objects::nonNull).toList();
         if (allRates.isEmpty()) {
             return new RateStats(0L, null, null, null, null);
@@ -295,6 +417,129 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
             allRates.stream().min(RateRange::compareTo).orElseThrow(),
             new RateRange(allRates.stream().mapToDouble(r -> r.lower).sum(), allRates.stream().mapToDouble(r -> r.upper).sum())
         );
+    }
+
+    private static boolean addBoundaryTuple(
+        List<Tuple<String, Tuple<Instant, Double>>> timeseries,
+        Collection<List<Tuple<String, Tuple<Instant, Double>>>> otherWindow,
+        int secondsInWindow,
+        boolean isLowerBoundary
+    ) {
+        String timeseriesId = timeseries.getFirst().v1();
+        var referenceTuple = isLowerBoundary ? timeseries.getFirst().v2() : timeseries.getLast().v2();
+        if (isLowerBoundary && referenceTuple.v1().toEpochMilli() % (secondsInWindow * 1000L) == 0) {
+            // The reference tuple is already on the boundary.
+            return true;
+        }
+        Tuple<Instant, Double> otherTuple = null;
+        long otherTimestamp = 0;
+        for (var doc : otherWindow) {
+            for (var tuple : doc) {
+                if (instantsInAdjacentWindows(tuple.v2().v1(), referenceTuple.v1(), secondsInWindow) == false) {
+                    return false;
+                }
+                String id = tuple.v1();
+                if (timeseriesId.equals(id)) {
+                    long timestamp = tuple.v2().v1().toEpochMilli();
+                    if (otherTuple == null
+                        || (timestamp > otherTimestamp && isLowerBoundary)
+                        || (timestamp < otherTimestamp && isLowerBoundary == false)) {
+                        otherTimestamp = timestamp;
+                        otherTuple = tuple.v2();
+                    }
+                }
+            }
+        }
+        if (otherTuple != null) {
+            if (isLowerBoundary) {
+                var valueAtLowerBoundary = valueAtLowerBoundary(otherTuple, referenceTuple, secondsInWindow);
+                timeseries.addFirst(new Tuple<>(timeseriesId, valueAtLowerBoundary));
+            } else {
+                var valueAtUpperBoundary = valueAtUpperBoundary(referenceTuple, otherTuple, secondsInWindow);
+                timeseries.addLast(new Tuple<>(timeseriesId, valueAtUpperBoundary));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void addLastTupleFromLowerWindow(
+        List<Tuple<String, Tuple<Instant, Double>>> timeseries,
+        Collection<List<Tuple<String, Tuple<Instant, Double>>>> lowerWindow,
+        int secondsInWindow
+    ) {
+        String timeseriesId = timeseries.getFirst().v1();
+        var referenceTuple = timeseries.getFirst().v2();
+        Tuple<String, Tuple<Instant, Double>> lowerTuple = null;
+        long lowerTimestamp = 0;
+        for (var doc : lowerWindow) {
+            for (var tuple : doc) {
+                if (instantsInAdjacentWindows(tuple.v2().v1(), referenceTuple.v1(), secondsInWindow) == false) {
+                    return;
+                }
+                String id = tuple.v1();
+                if (timeseriesId.equals(id)) {
+                    long timestamp = tuple.v2().v1().toEpochMilli();
+                    if (lowerTuple == null || (timestamp > lowerTimestamp)) {
+                        lowerTimestamp = timestamp;
+                        lowerTuple = tuple;
+                    }
+                }
+            }
+        }
+        if (lowerTuple != null) {
+            timeseries.addFirst(lowerTuple);
+        }
+    }
+
+    private static boolean instantsInAdjacentWindows(Instant first, Instant second, int secondsInWindow) {
+        long firstRounded = first.getEpochSecond() / secondsInWindow * secondsInWindow;
+        long secondRounded = second.getEpochSecond() / secondsInWindow * secondsInWindow;
+        long delta = Math.abs(firstRounded - secondRounded);
+        return delta == secondsInWindow;
+    }
+
+    private static Tuple<Instant, Double> valueAtLowerBoundary(
+        Tuple<Instant, Double> lowerTuple,
+        Tuple<Instant, Double> upperTuple,
+        int secondsInWindow
+    ) {
+        final double valueDelta;
+        final double baseValue;
+        if (upperTuple.v2() >= lowerTuple.v2()) {
+            valueDelta = upperTuple.v2() - lowerTuple.v2();
+            baseValue = lowerTuple.v2();
+        } else {
+            // Counter reset.
+            valueDelta = upperTuple.v2();
+            baseValue = 0;
+        }
+        // Interpolate between the two values to find the value at the boundary.
+        final double timeDelta = (upperTuple.v1().toEpochMilli() - lowerTuple.v1().toEpochMilli()) / 1000.0;
+        final double slope = valueDelta / timeDelta;
+        final long lowerBoundaryTimeSeconds = upperTuple.v1().getEpochSecond() / secondsInWindow * secondsInWindow;
+        final double lowerBoundaryValue = baseValue + slope * (lowerBoundaryTimeSeconds - lowerTuple.v1().toEpochMilli() / 1000.0);
+        return new Tuple<>(Instant.ofEpochSecond(lowerBoundaryTimeSeconds), lowerBoundaryValue);
+    }
+
+    private static Tuple<Instant, Double> valueAtUpperBoundary(
+        Tuple<Instant, Double> lowerTuple,
+        Tuple<Instant, Double> upperTuple,
+        int secondsInWindow
+    ) {
+        final double valueDelta;
+        if (upperTuple.v2() >= lowerTuple.v2()) {
+            valueDelta = upperTuple.v2() - lowerTuple.v2();
+        } else {
+            // Counter reset.
+            valueDelta = upperTuple.v2();
+        }
+        // Interpolate between the two values to find the value at the boundary.
+        final double timeDelta = (upperTuple.v1().toEpochMilli() - lowerTuple.v1().toEpochMilli()) / 1000.0;
+        final double slope = valueDelta / timeDelta;
+        final long upperBoundaryTimeSeconds = upperTuple.v1().getEpochSecond() / secondsInWindow * secondsInWindow;
+        final double upperBoundaryValue = lowerTuple.v2() + slope * (upperBoundaryTimeSeconds - lowerTuple.v1().toEpochMilli() / 1000.0);
+        return new Tuple<>(Instant.ofEpochSecond(upperBoundaryTimeSeconds), upperBoundaryValue);
     }
 
     void putTSDBIndexTemplate(List<String> patterns, @Nullable String mappingString) throws IOException {
@@ -348,14 +593,16 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertThat(actual, allOf(lessThanOrEqualTo(expected.upper), not(lessThan(expected.lower))));
     }
 
-    void assertNoFailedWindows(List<String> failedWindows, List<List<Object>> rows) {
+    void assertNoFailedWindows(List<String> failedWindows, List<List<Object>> rows, String agg) {
         if (failedWindows.isEmpty() == false) {
             var pctFailures = (double) failedWindows.size() / rows.size() * 100;
             var failureDetails = String.join("\n", failedWindows);
             if (failureDetails.length() > 2000) {
                 failureDetails = failureDetails.substring(0, 2000) + "\n... (truncated)";
             }
-            throw new AssertionError("Failed " + failedWindows.size() + " windows(" + pctFailures + "%):\n" + failureDetails);
+            throw new AssertionError(
+                "Failed. Agg: " + agg + " | Failed windows: " + failedWindows.size() + " windows(" + pctFailures + "%):\n" + failureDetails
+            );
         }
     }
 
@@ -366,6 +613,8 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
      * the same values from the documents in the group.
      */
     public void testRateGroupBySubset() {
+        var deltaAgg = ESTestCase.randomFrom(DELTA_AGG_OPTIONS);
+        var metricName = DELTA_AGG_METRIC_MAP.get(deltaAgg.v2());
         var window = ESTestCase.randomFrom(WINDOW_OPTIONS);
         var windowSize = window.v2();
         var windowStr = window.v1();
@@ -373,36 +622,66 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
         var dimensionsStr = dimensions.isEmpty()
             ? ""
             : ", " + dimensions.stream().map(d -> "attributes." + d).collect(Collectors.joining(", "));
-        try (var resp = run(String.format(Locale.ROOT, """
+        var query = String.format(Locale.ROOT, """
             TS %s
-            | STATS count(rate(metrics.counterl_hdd.bytes.read)),
-                    max(rate(metrics.counterl_hdd.bytes.read)),
-                    avg(rate(metrics.counterl_hdd.bytes.read)),
-                    min(rate(metrics.counterl_hdd.bytes.read)),
-                    sum(rate(metrics.counterl_hdd.bytes.read))
+            | STATS count(<DELTAGG>(metrics.<METRIC>)),
+                    max(<DELTAGG>(metrics.<METRIC>)),
+                    avg(<DELTAGG>(metrics.<METRIC>)),
+                    min(<DELTAGG>(metrics.<METRIC>)),
+                    sum(<DELTAGG>(metrics.<METRIC>)),
+                    values(<DELTAGG>(metrics.<METRIC>))
                 BY tbucket=bucket(@timestamp, %s) %s
             | SORT tbucket
-            | LIMIT 1000
-            """, DATASTREAM_NAME, windowStr, dimensionsStr))) {
+            """, DATASTREAM_NAME, windowStr, dimensionsStr).replaceAll("<DELTAGG>", deltaAgg.v1()).replaceAll("<METRIC>", metricName);
+        try (var resp = run(query)) {
             List<List<Object>> rows = consumeRows(resp);
             List<String> failedWindows = new ArrayList<>();
             var groups = groupedRows(documents, dimensions, windowSize);
+            Map<String, List<Collection<List<Tuple<String, Tuple<Instant, Double>>>>>> docsPerWindowPerTimeseries = new HashMap<>();
+            Map<String, List<List<Object>>> rowsPerTimeseries = new HashMap<>();
             for (List<Object> row : rows) {
-                var rowKey = getRowKey(row, dimensions, 5);
-                var windowDataPoints = groups.get(rowKey);
-                var docsPerTimeseries = groupByTimeseries(windowDataPoints, "counterl_hdd.bytes.read");
-                var rateAgg = calculateRateAggregation(docsPerTimeseries.values(), windowSize);
-                try {
-                    assertThat(row.getFirst(), equalTo(rateAgg.count));
-                    checkWithin((Double) row.get(1), rateAgg.max);
-                    checkWithin((Double) row.get(2), rateAgg.avg);
-                    checkWithin((Double) row.get(3), rateAgg.min);
-                    checkWithin((Double) row.get(4), rateAgg.sum);
-                } catch (AssertionError e) {
-                    failedWindows.add("Failed for row:\n" + row + "\nWanted: " + rateAgg + "\nException: " + e.getMessage());
+                var rowKey = getRowKey(row, dimensions, getTimestampIndex(query));
+                String timeseriesId = getTimeseriesId(rowKey);
+                if (timeseriesId.isEmpty()) {
+                    continue;
                 }
+                var windowDataPoints = groups.get(rowKey);
+                var docsPerTimeseries = groupByTimeseries(windowDataPoints, metricName);
+                docsPerWindowPerTimeseries.computeIfAbsent(timeseriesId, k -> new ArrayList<>()).add(docsPerTimeseries.values());
+                rowsPerTimeseries.computeIfAbsent(timeseriesId, k -> new ArrayList<>()).add(row);
             }
-            assertNoFailedWindows(failedWindows, rows);
+            for (var key : docsPerWindowPerTimeseries.keySet()) {
+                var rowList = rowsPerTimeseries.get(key);
+                var docsPerTimeseries = docsPerWindowPerTimeseries.get(key);
+                for (int i = 0; i < rowList.size(); i++) {
+                    var row = rowList.get(i);
+                    var rateAgg = calculateDeltaAggregation(docsPerTimeseries, i, windowSize, deltaAgg.v2());
+                    try {
+                        assertThat(row.getFirst(), equalTo(rateAgg.count));
+                        checkWithin((Double) row.get(1), rateAgg.max);
+                        checkWithin((Double) row.get(2), rateAgg.avg);
+                        checkWithin((Double) row.get(3), rateAgg.min);
+                        checkWithin((Double) row.get(4), rateAgg.sum);
+                    } catch (AssertionError e) {
+                        failedWindows.add(
+                            "ROWS: "
+                                + rows.size()
+                                + "|Failed for row:\n"
+                                + row
+                                + "\nWanted: "
+                                + rateAgg
+                                + "\nException: "
+                                + e.getMessage()
+                                + "\nRow times and values:\n\tTS:"
+                                + docsPerTimeseries.get(i)
+                                    .stream()
+                                    .map(ts -> ts.stream().map(t -> t.v2().v1() + "=" + t.v2().v2()).collect(Collectors.joining(", ")))
+                                    .collect(Collectors.joining("\n\tTS:"))
+                        );
+                    }
+                }
+                assertNoFailedWindows(failedWindows, rows, deltaAgg.v2().name());
+            }
         }
     }
 
@@ -414,6 +693,7 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
      */
     public void testRateGroupByNothing() {
         var groups = groupedRows(documents, List.of(), 60);
+        List<Collection<List<Tuple<String, Tuple<Instant, Double>>>>> docsPerWindowPerTimeseries = new ArrayList<>();
         try (var resp = run(String.format(Locale.ROOT, """
             TS %s
             | STATS count(rate(metrics.counterl_hdd.bytes.read)),
@@ -422,7 +702,6 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                     min(rate(metrics.counterl_hdd.bytes.read))
                 BY tbucket=bucket(@timestamp, 1 minute)
             | SORT tbucket
-            | LIMIT 1000
             """, DATASTREAM_NAME))) {
             List<List<Object>> rows = consumeRows(resp);
             List<String> failedWindows = new ArrayList<>();
@@ -430,7 +709,11 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                 var windowStart = windowStart(row.get(4), SECONDS_IN_WINDOW);
                 var windowDataPoints = groups.get(List.of(Long.toString(windowStart)));
                 var docsPerTimeseries = groupByTimeseries(windowDataPoints, "counterl_hdd.bytes.read");
-                var rateAgg = calculateRateAggregation(docsPerTimeseries.values(), SECONDS_IN_WINDOW);
+                docsPerWindowPerTimeseries.add(docsPerTimeseries.values());
+            }
+            for (int i = 0; i < rows.size(); i++) {
+                var row = rows.get(i);
+                var rateAgg = calculateDeltaAggregation(docsPerWindowPerTimeseries, i, SECONDS_IN_WINDOW, DeltaAgg.RATE);
                 try {
                     assertThat(row.getFirst(), equalTo(rateAgg.count));
                     checkWithin((Double) row.get(1), rateAgg.max);
@@ -440,7 +723,7 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                     failedWindows.add("Failed for row:\n" + row + "\nWanted: " + rateAgg + "\nException: " + e.getMessage());
                 }
             }
-            assertNoFailedWindows(failedWindows, rows);
+            assertNoFailedWindows(failedWindows, rows, "RATE");
         }
     }
 
@@ -469,12 +752,12 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                 %s
                 BY tbucket=bucket(@timestamp, %s) %s
             | SORT tbucket
-            | LIMIT 1000""", DATASTREAM_NAME, metricName, aggExpression, windowStr, dimensionsStr);
+            """, DATASTREAM_NAME, metricName, aggExpression, windowStr, dimensionsStr);
         try (EsqlQueryResponse resp = run(query)) {
             var groups = groupedRows(documents, dimensions, windowSize);
             List<List<Object>> rows = consumeRows(resp);
             for (List<Object> row : rows) {
-                var rowKey = getRowKey(row, dimensions, 1);
+                var rowKey = getRowKey(row, dimensions, getTimestampIndex(query));
                 var tsGroups = groupByTimeseries(groups.get(rowKey), metricName);
                 Object expectedVal = aggregatePerTimeseries(tsGroups, selectedAggs.get(0), selectedAggs.get(1));
                 Double actualVal = switch (row.get(0)) {
@@ -524,7 +807,7 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
     public void testGroupBySubset() {
         var dimensions = ESTestCase.randomNonEmptySubsetOf(dataGenerationHelper.attributesForMetrics);
         var dimensionsStr = dimensions.stream().map(d -> "attributes." + d).collect(Collectors.joining(", "));
-        try (EsqlQueryResponse resp = run(String.format(Locale.ROOT, """
+        var query = String.format(Locale.ROOT, """
             TS %s
             | STATS
                 max(max_over_time(metrics.gaugel_hdd.bytes.used)),
@@ -535,11 +818,12 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                 count(count_over_time(metrics.gaugel_hdd.bytes.used))
                 BY tbucket=bucket(@timestamp, 1 minute), %s
             | SORT tbucket
-            | LIMIT 1000""", DATASTREAM_NAME, dimensionsStr))) {
+            """, DATASTREAM_NAME, dimensionsStr);
+        try (EsqlQueryResponse resp = run(query)) {
             var groups = groupedRows(documents, dimensions, 60);
             List<List<Object>> rows = consumeRows(resp);
             for (List<Object> row : rows) {
-                var rowKey = getRowKey(row, dimensions, 6);
+                var rowKey = getRowKey(row, dimensions, getTimestampIndex(query));
                 var tsGroups = groupByTimeseries(groups.get(rowKey), "gaugel_hdd.bytes.used");
                 Function<Object, Double> toDouble = cell -> switch (cell) {
                     case Long l -> l.doubleValue();
@@ -576,7 +860,7 @@ public class RandomizedTimeSeriesIT extends AbstractEsqlIntegTestCase {
                 count(count_over_time(metrics.gaugel_hdd.bytes.used))
                 BY tbucket=bucket(@timestamp, 1 minute)
             | SORT tbucket
-            | LIMIT 1000""", DATASTREAM_NAME))) {
+            """, DATASTREAM_NAME))) {
             List<List<Object>> rows = consumeRows(resp);
             var groups = groupedRows(documents, List.of(), 60);
             for (List<Object> row : rows) {

@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.oteldata.otlp.datapoint;
 
 import io.opentelemetry.proto.common.v1.KeyValue;
+import io.opentelemetry.proto.metrics.v1.AggregationTemporality;
+import io.opentelemetry.proto.metrics.v1.ExponentialHistogramDataPoint;
+import io.opentelemetry.proto.metrics.v1.HistogramDataPoint;
 import io.opentelemetry.proto.metrics.v1.Metric;
 import io.opentelemetry.proto.metrics.v1.NumberDataPoint;
 import io.opentelemetry.proto.metrics.v1.SummaryDataPoint;
@@ -75,9 +78,11 @@ public interface DataPoint {
      *
      * @param mappingHints hints for building the metric value
      * @param builder the XContentBuilder to write the metric value to
+     * @param scratch a reusable, temporary buffer for building exponential histograms
      * @throws IOException if an I/O error occurs while writing to the builder
      */
-    void buildMetricValue(MappingHints mappingHints, XContentBuilder builder) throws IOException;
+    void buildMetricValue(MappingHints mappingHints, XContentBuilder builder, ExponentialHistogramConverter.BucketBuffer scratch)
+        throws IOException;
 
     /**
      * Returns the dynamic template name for the data point based on its type and value.
@@ -132,7 +137,8 @@ public interface DataPoint {
         }
 
         @Override
-        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder) throws IOException {
+        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder, ExponentialHistogramConverter.BucketBuffer scratch)
+            throws IOException {
             switch (dataPoint.getValueCase()) {
                 case AS_DOUBLE -> builder.value(dataPoint.getAsDouble());
                 case AS_INT -> builder.value(dataPoint.getAsInt());
@@ -171,6 +177,159 @@ public interface DataPoint {
         }
     }
 
+    record ExponentialHistogram(ExponentialHistogramDataPoint dataPoint, Metric metric) implements DataPoint {
+
+        @Override
+        public long getTimestampUnixNano() {
+            return dataPoint.getTimeUnixNano();
+        }
+
+        @Override
+        public List<KeyValue> getAttributes() {
+            return dataPoint.getAttributesList();
+        }
+
+        @Override
+        public long getStartTimestampUnixNano() {
+            return dataPoint.getStartTimeUnixNano();
+        }
+
+        @Override
+        public String getUnit() {
+            return metric.getUnit();
+        }
+
+        @Override
+        public String getMetricName() {
+            return metric.getName();
+        }
+
+        @Override
+        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder, ExponentialHistogramConverter.BucketBuffer scratch)
+            throws IOException {
+            switch (mappingHints.histogramMapping()) {
+                case AGGREGATE_METRIC_DOUBLE -> buildAggregateMetricDouble(builder, dataPoint.getSum(), dataPoint.getCount());
+                case TDIGEST -> buildTDigest(builder);
+                case EXPONENTIAL_HISTOGRAM -> ExponentialHistogramConverter.buildExponentialHistogram(dataPoint, builder);
+            }
+        }
+
+        private void buildTDigest(XContentBuilder builder) throws IOException {
+            builder.startObject();
+            builder.startArray("counts");
+            TDigestConverter.counts(dataPoint, builder::value);
+            builder.endArray();
+            builder.startArray("values");
+            TDigestConverter.centroidValues(dataPoint, builder::value);
+            builder.endArray();
+            builder.endObject();
+        }
+
+        @Override
+        public long getDocCount() {
+            return dataPoint.getCount();
+        }
+
+        @Override
+        public String getDynamicTemplate(MappingHints mappingHints) {
+            return getHistogramDynamicTemplate(mappingHints);
+        }
+
+        @Override
+        public boolean isValid(Set<String> errors) {
+            if (metric.getExponentialHistogram().getAggregationTemporality() != AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA) {
+                errors.add("cumulative exponential histogram metrics are not supported, ignoring " + metric.getName());
+                return false;
+            }
+            return true;
+        }
+    }
+
+    record Histogram(HistogramDataPoint dataPoint, Metric metric) implements DataPoint {
+        @Override
+        public long getTimestampUnixNano() {
+            return dataPoint.getTimeUnixNano();
+        }
+
+        @Override
+        public List<KeyValue> getAttributes() {
+            return dataPoint.getAttributesList();
+        }
+
+        @Override
+        public long getStartTimestampUnixNano() {
+            return dataPoint.getStartTimeUnixNano();
+        }
+
+        @Override
+        public String getUnit() {
+            return metric.getUnit();
+        }
+
+        @Override
+        public String getMetricName() {
+            return metric.getName();
+        }
+
+        @Override
+        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder, ExponentialHistogramConverter.BucketBuffer scratch)
+            throws IOException {
+            switch (mappingHints.histogramMapping()) {
+                case EXPONENTIAL_HISTOGRAM -> ExponentialHistogramConverter.buildExponentialHistogram(dataPoint, builder, scratch);
+                case TDIGEST -> buildTDigest(builder);
+                case AGGREGATE_METRIC_DOUBLE -> buildAggregateMetricDouble(builder, dataPoint.getSum(), dataPoint.getCount());
+            }
+        }
+
+        private void buildTDigest(XContentBuilder builder) throws IOException {
+            builder.startObject();
+            builder.startArray("counts");
+            TDigestConverter.counts(dataPoint, builder::value);
+            builder.endArray();
+            builder.startArray("values");
+            TDigestConverter.centroidValues(dataPoint, builder::value);
+            builder.endArray();
+            builder.endObject();
+        }
+
+        @Override
+        public long getDocCount() {
+            return dataPoint.getCount();
+        }
+
+        @Override
+        public String getDynamicTemplate(MappingHints mappingHints) {
+            return getHistogramDynamicTemplate(mappingHints);
+        }
+
+        @Override
+        public boolean isValid(Set<String> errors) {
+            if (metric.getHistogram().getAggregationTemporality() != AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA) {
+                errors.add("cumulative histogram metrics are not supported, ignoring " + metric.getName());
+                return false;
+            }
+            if (dataPoint.getBucketCountsCount() == 1 && dataPoint.getExplicitBoundsCount() == 0) {
+                errors.add("histogram with a single bucket and no explicit bounds is not supported, ignoring " + metric.getName());
+                return false;
+            }
+            for (int i = 1; i < dataPoint.getExplicitBoundsCount(); i++) {
+                if (dataPoint.getExplicitBounds(i - 1) >= dataPoint.getExplicitBounds(i)) {
+                    errors.add("histogram bounds are not sorted or not unique, ignoring " + metric.getName());
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static String getHistogramDynamicTemplate(MappingHints mappingHints) {
+        return switch (mappingHints.histogramMapping()) {
+            case AGGREGATE_METRIC_DOUBLE -> "summary";
+            case TDIGEST -> "histogram";
+            case EXPONENTIAL_HISTOGRAM -> "exponential_histogram";
+        };
+    }
+
     record Summary(SummaryDataPoint dataPoint, Metric metric) implements DataPoint {
 
         @Override
@@ -199,7 +358,8 @@ public interface DataPoint {
         }
 
         @Override
-        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder) throws IOException {
+        public void buildMetricValue(MappingHints mappingHints, XContentBuilder builder, ExponentialHistogramConverter.BucketBuffer scratch)
+            throws IOException {
             // TODO: Add support for quantiles
             buildAggregateMetricDouble(builder, dataPoint.getSum(), dataPoint.getCount());
         }

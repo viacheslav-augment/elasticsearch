@@ -83,11 +83,11 @@ import org.elasticsearch.indices.recovery.StartRecoveryRequest;
 import org.elasticsearch.indices.recovery.plan.PeerOnlyRecoveryPlannerService;
 import org.elasticsearch.indices.recovery.plan.RecoveryPlannerService;
 import org.elasticsearch.repositories.IndexId;
+import org.elasticsearch.repositories.LocalPrimarySnapshotShardContext;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardSnapshotResult;
 import org.elasticsearch.repositories.SnapshotIndexCommit;
-import org.elasticsearch.repositories.SnapshotShardContext;
 import org.elasticsearch.repositories.blobstore.ESBlobStoreRepositoryIntegTestCase;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.test.DummyShardLock;
@@ -616,7 +616,7 @@ public abstract class IndexShardTestCase extends ESTestCase {
         List<SearchOperationListener> soListener,
         IndexingOperationListener... listeners
     ) throws IOException {
-        final Settings nodeSettings = Settings.builder().put("node.name", routing.currentNodeId()).build();
+        final Settings nodeSettings = Settings.builder().put(nodeSettings()).put("node.name", routing.currentNodeId()).build();
         final IndexSettings indexSettings = new IndexSettings(indexMetadata, nodeSettings);
         final IndexShard indexShard;
         if (storeProvider == null) {
@@ -1282,7 +1282,7 @@ public abstract class IndexShardTestCase extends ESTestCase {
         final ShardGeneration shardGen;
         try (Engine.IndexCommitRef indexCommitRef = shard.acquireLastIndexCommit(true)) {
             repository.snapshotShard(
-                new SnapshotShardContext(
+                new LocalPrimarySnapshotShardContext(
                     shard.store(),
                     shard.mapperService(),
                     snapshot.getSnapshotId(),
@@ -1335,5 +1335,9 @@ public abstract class IndexShardTestCase extends ESTestCase {
 
     public static long recoverLocallyUpToGlobalCheckpoint(IndexShard indexShard) {
         return safeAwait(indexShard::recoverLocallyUpToGlobalCheckpoint);
+    }
+
+    protected Settings nodeSettings() {
+        return Settings.EMPTY;
     }
 }
