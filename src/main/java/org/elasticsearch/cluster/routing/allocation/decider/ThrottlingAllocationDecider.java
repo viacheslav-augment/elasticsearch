@@ -82,7 +82,8 @@ public class ThrottlingAllocationDecider extends AllocationDecider {
                 List<MutableShardRouting> shards = node.shards();
                 for (int i = 0; i < shards.size(); i++) {
                     MutableShardRouting shard = shards.get(i);
-                    if (shard.state() == ShardRoutingState.INITIALIZING && shard.primary()) {
+                    // Initializing primaries with a relocating node recover from another node, not the local gateway.
+                    if (shard.state() == ShardRoutingState.INITIALIZING && shard.primary() && shard.relocatingNodeId() == null) {
                         primariesInRecovery++;
                     }
                 }
