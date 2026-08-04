@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical.local;
 
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.expression.function.scalar.internal.PackDimension;
@@ -32,6 +33,7 @@ import static org.hamcrest.Matchers.instanceOf;
 public class IgnoreNullMetricsTests extends AbstractLocalLogicalPlanOptimizerTests {
 
     public void testSimple() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_COMMAND.isEnabled());
         LogicalPlan actual = localPlan("""
             TS test
             | STATS max(max_over_time(metric_1)) BY BUCKET(@timestamp, 1 min)
@@ -62,6 +64,7 @@ public class IgnoreNullMetricsTests extends AbstractLocalLogicalPlanOptimizerTes
     }
 
     public void testDimensionsAreNotFiltered() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_COMMAND.isEnabled());
         LogicalPlan actual = localPlan("""
             TS test
             | STATS max(max_over_time(metric_1)) BY dimension_1
@@ -85,6 +88,7 @@ public class IgnoreNullMetricsTests extends AbstractLocalLogicalPlanOptimizerTes
     }
 
     public void testFiltersAreJoinedWithOr() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_COMMAND.isEnabled());
         LogicalPlan actual = localPlan("""
             TS test
             | STATS max(max_over_time(metric_1)), min(min_over_time(metric_2))
@@ -118,6 +122,7 @@ public class IgnoreNullMetricsTests extends AbstractLocalLogicalPlanOptimizerTes
     }
 
     public void testSkipCoalescedMetrics() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_COMMAND.isEnabled());
         // Note: this test is passing because the reference attribute metric_2 in the stats block does not inherit the
         // metric property from the original field.
         LogicalPlan actual = localPlan("""
@@ -141,6 +146,7 @@ public class IgnoreNullMetricsTests extends AbstractLocalLogicalPlanOptimizerTes
      * check that stats blocks after the first are not sourced for adding metrics to the filter
      */
     public void testMultipleStats() {
+        assumeTrue("requires metrics command", EsqlCapabilities.Cap.METRICS_COMMAND.isEnabled());
         LogicalPlan actual = localPlan("""
             TS test
             | STATS m = max(max_over_time(metric_1))
