@@ -32,6 +32,12 @@ record TransportVersionReference(String name, String location) {
         assert file.toString().endsWith(".csv") : file + " does not end in .csv";
         List<TransportVersionReference> results = new ArrayList<>();
         for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            // Regardless of whether windows newlines exist (they could be added by git), we strip the line before
+            // checking for the comment character, so any remaining \r won't matter.
+            line = line.strip();
+            if (line.isEmpty() || line.startsWith("#")) {
+                continue;
+            }
             String[] parts = line.split(",", 2);
             if (parts.length != 2) {
                 throw new IOException("Invalid transport version data file [" + file + "]: " + line);
