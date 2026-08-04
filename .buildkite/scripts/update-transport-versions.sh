@@ -31,7 +31,9 @@ fi
 
 .ci/scripts/run-gradle.sh generateTransportVersion --backport-branches="${backport_branches}"
 
-if git diff --quiet -- "server/src/main/resources/transport/**"; then
+TRANSPORT_VERSION_DIR="server/src/main/resources/transport"
+
+if git diff --quiet -- "${TRANSPORT_VERSION_DIR}"; then
   echo "No transport version changes found after update. Skipping auto commit."
   exit 0
 fi
@@ -40,7 +42,7 @@ git config --global user.name elasticsearchmachine
 git config --global user.email 'infra-root+elasticsearchmachine@elastic.co'
 
 gh pr checkout "${BUILDKITE_PULL_REQUEST}"
-git add -A .
+git add -A -- "${TRANSPORT_VERSION_DIR}"
 git commit -m "$NEW_COMMIT_MESSAGE"
 git push
 
